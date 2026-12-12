@@ -11,6 +11,8 @@ import { canTransitionDossier } from './dossierStateMachine';
 import { computeScenarioFingerprint, generateAutonomousScenarios } from './scenario';
 import { simulateBondStudy, suggestBondTranches } from './bond';
 import { evaluateActionTaskOutcome } from './monitoring';
+import { selectPublishableFacts } from './provenance';
+import { normalizeLoginIdentifier } from '../lib/loginIdentifier';
 
 test('financial engine computes deterministic indicators and never turns missing values into zero', () => {
   const facts = {
@@ -135,6 +137,28 @@ test('bond engine never invents missing market rates and reconciles tranche tota
   assert.ok(simComplete.annualSchedule.length === 10);
   assert.ok((simComplete.totalInterestOverLife ?? 0) > 0);
   assert.equal(simComplete.postIssuanceNetDebt, 900);
+});
+
+test('demo test usernames and full email identifiers resolve consistently', () => {
+  assert.equal(normalizeLoginIdentifier('  Manager  '), 'manager@demo.local');
+  assert.equal(normalizeLoginIdentifier('CLIENT.ATLAS@DEMO.LOCAL'), 'client.atlas@demo.local');
+  assert.equal(normalizeLoginIdentifier('person@example.com'), 'person@example.com');
+  assert.equal(normalizeLoginIdentifier('user name'), 'user name');
+});
+
+test('only verified, finite, non-conflicting extracted facts can be published as financial facts', () => {
+  const candidates = [
+    { fact_code: 'revenue', normalized_value: 100, currency: 'MAD', unit: 'KMAD', validation_status: 'NEEDS_REVIEW' },
+    { fact_code: 'cogs', normalized_value: 50, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+    { fact_code: 'cogs', normalized_value: 55, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+    { fact_code: 'cash', normalized_value: Number.NaN, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+    { fact_code: 'equity', normalized_value: 20, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+    { fact_code: 'equity', normalized_value: 20, currency: 'MAD', unit: 'MAD', validation_status: 'VERIFIED' },
+    { fact_code: 'debt', normalized_value: 40, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+    { fact_code: 'debt', normalized_value: 40, currency: 'MAD', unit: 'KMAD', validation_status: 'VERIFIED' },
+  ];
+
+  assert.deepEqual(selectPublishableFacts(candidates).map((fact) => fact.fact_code), ['debt']);
 });
 
 test('monitoring engine distinguishes achieved, partially achieved, not achieved, and not evidenced', () => {
