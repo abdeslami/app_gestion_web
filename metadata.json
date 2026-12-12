@@ -1,0 +1,6 @@
+{
+  "name": "Stratum Finance",
+  "description": "Plateforme d'intelligence financière d'entreprise : dossiers, extraction PDF traçable, analyse déterministe, simulation de scénarios, financement obligataire et suivi des plans d'action.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
