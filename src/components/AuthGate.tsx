@@ -124,10 +124,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   const quickRoleHint =
     lang === 'en'
-      ? 'Click a role to fill its identifier, then enter the password chosen during setup.'
+      ? 'Sign in with the short username shown or its full email. Use the administrator password from setup unless you set a separate demo password for non-owner accounts.'
       : lang === 'ar'
-      ? 'اختر دوراً لتعبئة البريد الإلكتروني تلقائياً، ثم أدخل كلمة المرور المحددة أثناء التهيئة.'
-      : 'Cliquez sur un rôle pour pré-remplir son identifiant, puis saisissez le mot de passe défini à l’initialisation.';
+      ? 'سجّل الدخول باسم المستخدم المختصر أو عنوان بريده الكامل. استخدم كلمة مرور المسؤول المحددة عند الإعداد، إلا إذا عيّنت كلمة مرور اختبار منفصلة للحسابات الأخرى.'
+      : 'Connectez-vous avec le nom court affiché ou son adresse e-mail complète. Utilisez le mot de passe administrateur défini à l’initialisation, sauf mot de passe de test distinct pour les autres comptes.';
+
+  const loginIdentifierLabel =
+    lang === 'en' ? 'Email or test username' : lang === 'ar' ? 'البريد الإلكتروني أو اسم مستخدم الاختبار' : 'E-mail ou identifiant de test';
+  const loginIdentifierPlaceholder = lang === 'en' ? 'manager or name@company.com' : lang === 'ar' ? 'manager أو name@company.com' : 'manager ou nom@entreprise.ma';
 
   return (
     <div className="min-h-screen bg-white text-[#171717] flex flex-col justify-between">
@@ -301,6 +305,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                           }`}
                         >
                           <div className="text-[11px] font-mono font-semibold">{acc.role}</div>
+                          <div className="text-[11px] font-mono font-medium">{acc.email.split('@')[0]}</div>
+                          <div className="text-[11px] font-medium truncate">{acc.fullName}</div>
                           <div className={`text-[11px] font-mono truncate ${active ? 'text-[#E5E5E5]' : 'text-[#525252]'}`}>
                             {acc.email}
                           </div>
@@ -314,12 +320,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
               <div>
                 <label htmlFor="login-email" className="block text-xs font-medium text-[#171717] mb-1">
-                  {t.email}
+                  {loginIdentifierLabel}
                 </label>
                 <input
                   id="login-email"
-                  type="email"
+                  type="text"
                   required
+                  autoComplete="username"
+                  placeholder={loginIdentifierPlaceholder}
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
                   className="w-full border border-[#E5E5E5] px-3 py-2 text-sm text-[#171717] focus:border-[#000000] focus:outline-none"

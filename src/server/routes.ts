@@ -40,6 +40,8 @@ import { canTransitionDossier } from '../engine/dossierStateMachine';
 import { generateAutonomousScenarios } from '../engine/scenario';
 import { simulateBondStudy, suggestBondTranches, type BondTrancheInput } from '../engine/bond';
 import { evaluateActionTaskOutcome } from '../engine/monitoring';
+import { selectPublishableFacts } from '../engine/provenance';
+import { normalizeLoginIdentifier } from '../lib/loginIdentifier';
 import type { DossierStatus, FormulaDefinition, TaskStatus, UserRole } from '../engine/types';
 
 // Simple in-memory login rate limiter
@@ -100,7 +102,7 @@ function loadFormulaCatalogFromDb(): FormulaDefinition[] {
 function getFactsMap(companyId: string, periodLabel: string): Record<string, number | null> {
   const db = getDb();
   const rows = db
-    .prepare('SELECT fact_code, value FROM financial_facts WHERE company_id = ? AND period_label = ?')
+    .prepare('SELECT fact_code, value FROM financial_facts WHERE company_id = ? AND period_label = ? AND is_approved = 1')
     .all(companyId, periodLabel) as Array<{ fact_code: string; value: number | null }>;
   const map: Record<string, number | null> = {};
   for (const r of rows) map[r.fact_code] = r.value;
@@ -271,7 +273,9 @@ export function createApiRouter(): Router {
     }
 
     const db = getDb();
-    const cleanEmail = email.trim().toLowerCase();
+    // Demo users can sign in with their short username or full email; aliases resolve
+    // only to the reserved demo.local namespace. Real users continue to use email.
+    const cleanEmail = normalizeLoginIdentifier(email);
     const userRow = db
       .prepare('SELECT id, email, full_name, role, password_hash, is_active FROM users WHERE email = ?')
       .get(cleanEmail) as
@@ -784,30 +788,34 @@ export function createApiRouter(): Router {
       'INSERT INTO dossier_versions (id, dossier_id, version_number, status, actor_id, comment, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
     ).run(crypto.randomUUID(), dossier.id, nextVersion, targetStatus, req.user!.id, comment ?? '', now);
 
-    // If approved, promote verified/extracted values into approved financial_facts if present
+    // Approval publishes only explicitly verified, unambiguous source values.
+    // A fresh approved dossier supersedes prior facts for this company/period; values
+    // not verified in this revision stay unavailable instead of leaking stale data.
     if (targetStatus === 'APPROVED') {
       const extracted = db
-        .prepare('SELECT fact_code, normalized_value, currency, unit FROM extracted_values WHERE dossier_id = ?')
-        .all(dossier.id) as Array<{ fact_code: string; normalized_value: number | null; currency: string; unit: string }>;
+        .prepare('SELECT fact_code, normalized_value, currency, unit, validation_status FROM extracted_values WHERE dossier_id = ?')
+        .all(dossier.id) as Array<{
+          fact_code: string;
+          normalized_value: number | null;
+          currency: string;
+          unit: string;
+          validation_status: string;
+        }>;
 
-      for (const ev of extracted) {
-        if (ev.normalized_value !== null) {
-          db.prepare(
-            `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-             ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET value = excluded.value, is_approved = 1, source_dossier_id = excluded.source_dossier_id, updated_at = excluded.updated_at`
-          ).run(
-            crypto.randomUUID(),
-            dossier.company_id,
-            dossier.period_label,
-            ev.fact_code,
-            ev.normalized_value,
-            ev.currency,
-            ev.unit,
-            dossier.id,
-            now
-          );
-        }
+      db.prepare('UPDATE financial_facts SET is_approved = 0, updated_at = ? WHERE company_id = ? AND period_label = ?')
+        .run(now, dossier.company_id, dossier.period_label);
+
+      for (const ev of selectPublishableFacts(extracted)) {
+        db.prepare(
+          `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET
+             value = excluded.value, currency = excluded.currency, unit = excluded.unit,
+             is_approved = 1, source_dossier_id = excluded.source_dossier_id, updated_at = excluded.updated_at`
+        ).run(
+          crypto.randomUUID(), dossier.company_id, dossier.period_label, ev.fact_code,
+          ev.normalized_value, ev.currency, ev.unit, dossier.id, now
+        );
       }
     }
 
@@ -862,8 +870,8 @@ export function createApiRouter(): Router {
       res.status(403).json({ error: 'Cross-company access denied.' });
       return;
     }
-    if (req.user!.role === 'CLIENT_VIEWER' || req.user!.role === 'AUDITOR') {
-      res.status(403).json({ error: 'Read-only role cannot modify extracted values.' });
+    if (!isManagerRole(req.user!.role)) {
+      res.status(403).json({ error: 'Only an authorized manager can verify or correct extracted financial values.' });
       return;
     }
 
@@ -872,6 +880,19 @@ export function createApiRouter(): Router {
       reason?: string;
       validationStatus?: 'VERIFIED' | 'NEEDS_REVIEW' | 'REJECTED';
     };
+
+    if (
+      normalizedValue !== undefined &&
+      normalizedValue !== null &&
+      (typeof normalizedValue !== 'number' || !Number.isFinite(normalizedValue))
+    ) {
+      res.status(400).json({ error: 'normalizedValue must be a finite number or null.' });
+      return;
+    }
+    if (validationStatus !== undefined && !['VERIFIED', 'NEEDS_REVIEW', 'REJECTED'].includes(validationStatus)) {
+      res.status(400).json({ error: 'Unsupported extraction validation status.' });
+      return;
+    }
 
     const now = new Date().toISOString();
     const nextVal = normalizedValue === undefined ? row.normalized_value : normalizedValue;
@@ -893,26 +914,39 @@ export function createApiRouter(): Router {
       'UPDATE extracted_values SET normalized_value = ?, validation_status = ?, reviewed_by = ?, updated_at = ? WHERE id = ?'
     ).run(nextVal, nextStatus, req.user!.id, now, row.id);
 
-    // Sync into financial_facts if dossier is approved or completed
+    // Keep the authoritative fact synchronized with the review state. A rejected,
+    // pending, or cleared value must not remain usable by analysis or AI retrieval.
     const dossier = db.prepare('SELECT status FROM dossiers WHERE id = ?').get(row.dossier_id) as
       | { status: DossierStatus }
       | undefined;
-    if (dossier && (dossier.status === 'APPROVED' || dossier.status === 'COMPLETED') && nextVal !== null) {
+    if (dossier && (dossier.status === 'APPROVED' || dossier.status === 'COMPLETED')) {
       db.prepare(
-        `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-         ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      ).run(
-        crypto.randomUUID(),
-        row.company_id,
-        row.period_label,
-        row.fact_code,
-        nextVal,
-        row.currency,
-        row.unit,
-        row.dossier_id,
-        now
-      );
+        `UPDATE financial_facts SET is_approved = 0, updated_at = ?
+         WHERE company_id = ? AND period_label = ? AND fact_code = ? AND source_dossier_id = ?`
+      ).run(now, row.company_id, row.period_label, row.fact_code, row.dossier_id);
+
+      const dossierCandidates = db
+        .prepare('SELECT fact_code, normalized_value, currency, unit, validation_status FROM extracted_values WHERE dossier_id = ?')
+        .all(row.dossier_id) as Array<{
+          fact_code: string;
+          normalized_value: number | null;
+          currency: string;
+          unit: string;
+          validation_status: string;
+        }>;
+      const publishable = selectPublishableFacts(dossierCandidates).find((fact) => fact.fact_code === row.fact_code);
+      if (publishable) {
+        db.prepare(
+          `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET
+             value = excluded.value, currency = excluded.currency, unit = excluded.unit,
+             source_dossier_id = excluded.source_dossier_id, is_approved = 1, updated_at = excluded.updated_at`
+        ).run(
+          crypto.randomUUID(), row.company_id, row.period_label, row.fact_code,
+          publishable.normalized_value, publishable.currency, publishable.unit, row.dossier_id, now
+        );
+      }
     }
 
     logAudit({
@@ -963,35 +997,35 @@ export function createApiRouter(): Router {
 
     db.prepare("UPDATE dossiers SET status = 'PROCESSING', updated_at = ? WHERE id = ?").run(now, dossier.id);
 
-    // Ensure extracted values are synced to financial_facts
+    // Diagnosis consumes only the reviewer-approved snapshot. Do not promote pending
+    // extraction candidates here: diagnosis must never be a way around human review.
     const extracted = db
-      .prepare('SELECT fact_code, normalized_value, currency, unit FROM extracted_values WHERE dossier_id = ?')
-      .all(dossier.id) as Array<{ fact_code: string; normalized_value: number | null; currency: string; unit: string }>;
+      .prepare('SELECT fact_code, normalized_value, currency, unit, validation_status FROM extracted_values WHERE dossier_id = ?')
+      .all(dossier.id) as Array<{
+        fact_code: string;
+        normalized_value: number | null;
+        currency: string;
+        unit: string;
+        validation_status: string;
+      }>;
 
-    for (const ev of extracted) {
-      if (ev.normalized_value !== null) {
-        db.prepare(
-          `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-           ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET value = excluded.value, is_approved = 1, updated_at = excluded.updated_at`
-        ).run(
-          crypto.randomUUID(),
-          dossier.company_id,
-          dossier.period_label,
-          ev.fact_code,
-          ev.normalized_value,
-          ev.currency,
-          ev.unit,
-          dossier.id,
-          now
-        );
-      }
+    for (const ev of selectPublishableFacts(extracted)) {
+      db.prepare(
+        `INSERT INTO financial_facts (id, company_id, period_label, fact_code, value, currency, unit, source_dossier_id, is_approved, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(company_id, period_label, fact_code) DO UPDATE SET
+           value = excluded.value, currency = excluded.currency, unit = excluded.unit,
+           is_approved = 1, source_dossier_id = excluded.source_dossier_id, updated_at = excluded.updated_at`
+      ).run(
+        crypto.randomUUID(), dossier.company_id, dossier.period_label, ev.fact_code,
+        ev.normalized_value, ev.currency, ev.unit, dossier.id, now
+      );
     }
 
     const currentFacts = getFactsMap(dossier.company_id, dossier.period_label);
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
         .all(dossier.company_id) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
     const priorPeriod = periods.find((p) => p < dossier.period_label) ?? null;
@@ -1143,7 +1177,7 @@ export function createApiRouter(): Router {
     const company = db.prepare('SELECT * FROM companies WHERE id = ?').get(companyId);
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label ASC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label ASC')
         .all(companyId) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
 
@@ -1243,7 +1277,7 @@ export function createApiRouter(): Router {
 
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
         .all(companyId) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
     const activePeriod = periodLabel && periods.includes(periodLabel) ? periodLabel : periods[0];
@@ -1477,7 +1511,7 @@ export function createApiRouter(): Router {
     // Also pull latest baseline financials for debt/EBITDA impact
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
         .all(companyId) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
     const latestFacts = periods[0] ? getFactsMap(companyId, periods[0]) : {};
@@ -1639,7 +1673,7 @@ export function createApiRouter(): Router {
     const db = getDb();
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
         .all(companyId) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
     const latestFacts = periods[0] ? getFactsMap(companyId, periods[0]) : {};
@@ -1827,7 +1861,7 @@ export function createApiRouter(): Router {
     if (measuredVal === null && action.target_indicator_code) {
       const periods = (
         db
-          .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+          .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
           .all(action.company_id) as Array<{ period_label: string }>
       ).map((p) => p.period_label);
       if (periods[0]) {
@@ -1994,7 +2028,7 @@ export function createApiRouter(): Router {
     };
     const periods = (
       db
-        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+        .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
         .all(companyId) as Array<{ period_label: string }>
     ).map((p) => p.period_label);
     const activePeriod =
@@ -2373,7 +2407,7 @@ export function createApiRouter(): Router {
       .map((c) => {
         const periods = (
           db
-            .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? ORDER BY period_label DESC')
+            .prepare('SELECT DISTINCT period_label FROM financial_facts WHERE company_id = ? AND is_approved = 1 ORDER BY period_label DESC')
             .all(c.id) as Array<{ period_label: string }>
         ).map((p) => p.period_label);
         const latest = periods[0] ?? null;

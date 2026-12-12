@@ -76,6 +76,8 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Allow Arena's dynamic preview subdomains without accepting arbitrary Host headers.
+      allowedHosts: ['.e2b.app'],
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
